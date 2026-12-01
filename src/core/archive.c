@@ -156,6 +156,7 @@ typedef struct {
     uint64_t comp_size; /* store 块 = raw_size */
     uint64_t raw_size;
     uint32_t crc;       /* 落盘字节 CRC */
+    int bad;            /* 1 = 块伸进了被截掉的部分（降级模式）：不解码、不分配，按坏块报告 */
 } arc_block;
 
 typedef struct {
@@ -1942,6 +1943,37 @@ static int arc_file_exists(const char *path) {
     return 1;
 }
 
+/* 块表里来自不可信归档的两个 64 位字段：offset 和 comp_size。以前完全没有上限——一个几 KB
+ * 的归档可以声明一个 32 GiB 的块，读取端会原样 malloc（索引明文模糊测试在 TSan 下抓到的）。
+ * 真正的约束不是某个数字，而是"块是文件里实际存在的字节"：data_off + offset + comp_size
+ * 不能越过 limit（正常模式 = 索引起点；降级模式 = 文件末尾）。
+ *   strict = 1（尾部完好）：越界 = 归档损坏，整个拒绝。
+ *   strict = 0（降级模式，索引来自镜像）：越界的块只是被截掉了——标记为坏块，其余照常。
+ *              这是镜像存在的意义：不能因为最后一个块伸进了被截掉的部分就整个放弃。
+ * 另加一道合理性检查：压缩后不该比压缩前大太多（帧头远不到 1 MiB），防止"声明一个巨大的
+ * 压缩块"绕过前者。这一条在两种模式下都拒绝：它不是截断能造成的。 */
+static omnic_status arc_check_block_bounds(arc_index *ix, uint64_t data_off, uint64_t limit, int strict) {
+    for (size_t i = 0; i < ix->nblk; i++) {
+        arc_block *b = &ix->blk[i];
+        if (b->comp_size == 0 && b->raw_size == 0) continue; /* 空块：没有字节 */
+        if (b->fmt != 0 && b->comp_size > b->raw_size + (1u << 20)) {
+            omnic_set_error("block %zu: compressed size %llu exceeds its uncompressed size %llu — corrupt archive",
+                            i, (unsigned long long)b->comp_size, (unsigned long long)b->raw_size);
+            return OMNIC_E_DATA;
+        }
+        if (b->offset > limit || b->comp_size > limit - b->offset ||
+            data_off + b->offset + b->comp_size > limit) {
+            if (strict) {
+                omnic_set_error("block %zu lies outside the archive (offset %llu, size %llu) — corrupt archive",
+                                i, (unsigned long long)b->offset, (unsigned long long)b->comp_size);
+                return OMNIC_E_DATA;
+            }
+            b->bad = 1; /* 被截掉了：解包时按坏块处理，不解码、不分配 */
+        }
+    }
+    return OMNIC_OK;
+}
+
 /* 读一段压缩索引（zstd 帧 + CRC），解压并解析进 *ix。
  * tail_ok 非空时回写"这段索引是否完整落在文件内"。 */
 static omnic_status arc_load_index_blob(FILE *f, uint64_t off, uint64_t comp, uint32_t crc,
@@ -2114,8 +2146,21 @@ static omnic_status arc_open_index(const char *archive_path, FILE **out_f, arc_i
         ix->file_size = fsize;
         /* 降级模式没有扩展区：Footer 没了就找不到它。属主/扩展属性这次不恢复。 */
         ix->data_off = data_off;
+        st = arc_check_block_bounds(ix, data_off, fsize, 0); /* 被截掉的块标 bad，其余照常 */
+        if (st != OMNIC_OK) {
+            arc_index_mem_free(ix);
+            fclose(f);
+            return st;
+        }
         *out_f = f;
         return OMNIC_OK;
+    }
+    /* 尾部完好：块必须整个落在数据区里（数据区到索引起点为止）；然后扩展区。 */
+    st = arc_check_block_bounds(ix, data_off, index_off, 1);
+    if (st != OMNIC_OK) {
+        arc_index_mem_free(ix);
+        fclose(f);
+        return st;
     }
     /* 尾部完好：扩展区（属主/扩展属性）。v1 没有这块，偏移必须为 0 */
     omnic_status est = OMNIC_OK;
@@ -2203,6 +2248,7 @@ static int ent_has_data(const arc_entry *e) {
  * file_end 非零 = 降级模式（索引取自镜像、尾部已丢）：块必须整个落在它之前。 */
 static int decode_block(FILE *f, const arc_block *b, uint64_t data_off, uint64_t file_end,
                         uint8_t **raw) {
+    if (b->bad) return 1; /* 被截掉的块：不解码、不分配，按坏块报告（见 arc_check_block_bounds） */
     uint64_t start = data_off + b->offset;
     uint64_t stored = (b->fmt == 0) ? b->raw_size : b->comp_size;
     /* 降级模式下块必须整个落在文件内。注：纵深防御——越过文件末尾的块，fread 读不足、CRC

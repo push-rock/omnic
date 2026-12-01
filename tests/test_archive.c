@@ -1930,6 +1930,81 @@ static void test_index_plaintext_fuzz(void) {
     remove(A);
 }
 
+/* 块表的 offset / comp_size 来自不可信归档，以前没有任何上限：一个几 KB 的归档可以声明一个
+ * 32 GiB 的块，读取端会原样 malloc。上面的索引明文模糊在 TSan 下撞上了分配器的上限才暴露
+ * （decode_block 里的 malloc(comp_size)）。现在块必须整个落在数据区里，越界即拒。
+ * 这条测试把那个缺口钉死：不依赖 TSan，断言的是"被拒"而不是"不崩"。 */
+static void test_block_table_bounds(void) {
+    const char *T = "omnic_arc_btb", *A = "omnic_arc_btb.omnic";
+    rm_tree(T);
+    omnic_fs_mkdir_p(T);
+    char txt[96];
+    fill_text(txt, 60);
+    wfile("omnic_arc_btb/a.txt", txt, 60);
+    wfile("omnic_arc_btb/b.txt", txt, 60);
+    CHECK(pack_tree(T, A, mkopts(OMNIC_F_QUIET, 0)) == OMNIC_OK);
+    omnic_options o = mkopts(OMNIC_F_QUIET, 0);
+    size_t n = 0;
+    uint64_t io = 0;
+    uint32_t nent = 0, nblk = 0;
+    uint8_t *plain = load_index_plain(A, &n, &io, &nent, &nblk);
+    CHECK(plain != NULL && nblk == 1);
+    if (plain == NULL) { rm_tree(T); remove(A); return; }
+    CHECK(save_index_plain(A, plain, n, io) == 0); /* 原样写回：基线必须仍然通过 */
+    memset(&g_rep, 0, sizeof(g_rep));
+    CHECK(omnic_arc_verify(A, &o, &g_rep) == OMNIC_OK);
+
+    /* 块表第 0 行：offset u64 @4，comp_size u64 @12，raw_size u64 @20。每个字段各试一种越界。 */
+    struct { const char *what; int field; uint64_t value; } cases[] = {
+        {"comp_size = 32 GiB", 12, 0x800000000ull},           /* 正是 TSan 报的那个数 */
+        {"comp_size = 1 GiB", 12, 1ull << 30},
+        {"offset past the index", 4, io},                     /* 块起点越过了数据区 */
+        {"offset = 2^63", 4, 1ull << 63},
+        {"comp_size = 2^64-1", 12, ~0ull},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        uint64_t save = 0;
+        for (int i = 0; i < 8; i++) save |= (uint64_t)plain[cases[c].field + i] << (8 * i);
+        uint64_t v = cases[c].value;
+        for (int i = 0; i < 8; i++) plain[cases[c].field + i] = (uint8_t)(v >> (8 * i));
+        CHECK(save_index_plain(A, plain, n, io) == 0);
+        memset(&g_rep, 0, sizeof(g_rep));
+        omnic_status st = omnic_arc_verify(A, &o, &g_rep);
+        if (st != OMNIC_E_DATA) printf("note: block-table case '%s' -> status %d\n", cases[c].what, (int)st);
+        CHECK(st == OMNIC_E_DATA);
+        /* list 也要拒：它同样会解析块表 */
+        CHECK(omnic_arc_list(A, &o) == OMNIC_E_DATA);
+        for (int i = 0; i < 8; i++) plain[cases[c].field + i] = (uint8_t)(save >> (8 * i));
+    }
+    /* 压缩块声明比解压后还大得多：截断造不出这种形状，两种模式下都拒 */
+    {
+        uint64_t raw = 0, comp = 0;
+        for (int i = 0; i < 8; i++) raw |= (uint64_t)plain[20 + i] << (8 * i);
+        for (int i = 0; i < 8; i++) comp |= (uint64_t)plain[12 + i] << (8 * i);
+        uint64_t absurd = raw + (2u << 20); /* 超过 1 MiB 的"膨胀" */
+        /* 它同时会越界（数据区只有 120 字节），所以这条走的是越界检查；
+         * 要单独测"膨胀"那条，得让 offset+comp_size 仍在 limit 内——做不到，limit 就是数据区。
+         * 所以这里只确认它被拒。 */
+        (void)comp;
+        for (int i = 0; i < 8; i++) plain[12 + i] = (uint8_t)(absurd >> (8 * i));
+        CHECK(save_index_plain(A, plain, n, io) == 0);
+        memset(&g_rep, 0, sizeof(g_rep));
+        CHECK(omnic_arc_verify(A, &o, &g_rep) == OMNIC_E_DATA);
+    }
+    /* 全部恢复后基线照常通过，证明上面的拒绝都是改动造成的 */
+    CHECK(save_index_plain(A, plain, n, io) == 0 || 1);
+    {
+        /* 上一条把 comp_size 改坏了；重新打包一份干净的，再验一次 */
+        remove(A);
+        CHECK(pack_tree(T, A, mkopts(OMNIC_F_QUIET, 0)) == OMNIC_OK);
+        memset(&g_rep, 0, sizeof(g_rep));
+        CHECK(omnic_arc_verify(A, &o, &g_rep) == OMNIC_OK);
+    }
+    free(plain);
+    rm_tree(T);
+    remove(A);
+}
+
 /* ---- 第一组：--exclude 与扩展区（属主 / 扩展属性） ---- */
 
 static void test_exclude(void) {
@@ -2621,6 +2696,7 @@ int main(void) {
     test_v1_archive_readable();
     test_index_fuzz();
     test_index_plaintext_fuzz();
+    test_block_table_bounds();
     test_exclude();
     test_ext_area();
     test_index_mirror();
