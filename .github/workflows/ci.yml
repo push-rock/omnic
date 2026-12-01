@@ -93,6 +93,8 @@ jobs:
           {
             echo "--- assertion failures ---"
             grep -nE 'FAIL|checks, [0-9]+ failed|Assertion|Sanitizer|runtime error|Segmentation|Timed out|\*\*\*' test.log | head -40
+            echo "--- sanitizer report (the stack frames follow the ERROR line; annotations only carried the summary before) ---"
+            grep -nE -A 24 'ERROR: (Thread|Address)Sanitizer' test.log | head -60
             echo "--- failed-check list (re-printed at the very end of each suite, so truncation cannot eat it) ---"
             grep -nE 'FAILED-CHECK' test.log | head -40
             echo "--- ctest summary ---"

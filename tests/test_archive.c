@@ -356,8 +356,18 @@ static int save_index_plain(const char *arc, uint8_t *plain, size_t n, uint64_t 
         uint64_t io = 0, ic = 0;
         for (int i = 0; i < 8; i++) io |= (uint64_t)ftr[8 + i] << (8 * i);
         for (int i = 0; i < 8; i++) ic |= (uint64_t)ftr[16 + i] << (8 * i);
-        if (io != index_off || io + ic + 32 > (uint64_t)sz) { fclose(f); return -1; } /* 布局不符 */
-        ext_len = (size_t)((uint64_t)sz - 32 - (io + ic));
+        /* 布局必须自洽：索引末尾不能越过 Footer，也不能在 Footer 之前留下缺口。
+         * 以前只检查"越过"，于是一个被模糊测试写坏的归档（Footer 里的长度和文件对不上）
+         * 会让下面的 ext_len 下溢成几十 GB，TSan 腿的分配器就这么被撑爆了。 */
+        if (io != index_off || io < 32 || io > (uint64_t)sz || ic > (uint64_t)sz - io - 32) {
+            fclose(f);
+            return -1;
+        }
+        ext_len = (size_t)((uint64_t)sz - 32 - (io + ic)); /* 现在 io+ic+32 <= sz，不会下溢 */
+        if (ext_len > (64u << 20)) { /* 扩展区不该有这么大：归档已经坏了 */
+            fclose(f);
+            return -1;
+        }
         if (ext_len > 0) {
             ext = (unsigned char *)malloc(ext_len);
             if (ext == NULL || fseek(f, (long)(io + ic), SEEK_SET) != 0 ||
