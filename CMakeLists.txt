@@ -128,6 +128,8 @@ endif()
 
 # ---- libomnic（INT-LIB-001） ----
 set(OMNIC_SRC
+  src/cli/argp.c
+  src/cli/report.c
   src/core/api.c
   src/core/archive.c
   src/core/blockio.c
@@ -240,7 +242,9 @@ if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "GNU")
 endif()
 
 # ---- CLI ----
-add_executable(omnic src/cli/argp.c src/cli/main.c src/cli/report.c)
+# 只有 main.c 在可执行文件里；参数解析（argp.c）和报告打印（report.c）属于 omnic_core：
+# 它们只依赖公开头文件，库的用户（GUI、别的前端）用得上，测试也能直接链。
+add_executable(omnic src/cli/main.c)
 target_link_libraries(omnic PRIVATE omnic_core)
 
 # ---- bench（A7 / TST-PERF-001：适配层损耗基准 + README 数据源） ----
@@ -264,8 +268,11 @@ endif()
 
 # ---- tests（SW-INF-004） ----
 enable_testing()
+# 语料与样本的路径不靠相对路径猜：从哪个目录运行都能找到（test_core 的 lzip 语料和 .Z 样本
+# 曾因相对路径在别的目录下整段静默跳过，同一份测试因此有两种检查数）
 add_executable(test_core tests/test_core.c)
 target_link_libraries(test_core PRIVATE omnic_core)
+target_compile_definitions(test_core PRIVATE OMNIC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME core COMMAND test_core)
 
 if(OMNIC_CODEC_ZSTD)
@@ -275,6 +282,14 @@ if(OMNIC_CODEC_ZSTD)
   # v1 样本归档的路径不靠相对路径猜：从哪个目录运行都能找到
   target_compile_definitions(test_archive PRIVATE OMNIC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   add_test(NAME archive COMMAND test_archive)
+
+  # CLI：参数解析直接调；端到端启动真正的 omnic.exe，所以依赖它先编出来
+  add_executable(test_cli tests/test_cli.c)
+  target_link_libraries(test_cli PRIVATE omnic_core)
+  target_compile_definitions(test_cli PRIVATE ${OMNIC_DEFS})
+  target_compile_definitions(test_cli PRIVATE OMNIC_EXE="$<TARGET_FILE:omnic>")
+  add_dependencies(test_cli omnic)
+  add_test(NAME cli COMMAND test_cli)
 endif()
 
 # 没有超时的话，一个卡住的测试会把整个 CI 腿拖到 Actions 的上限才被杀，日志里什么都没有。
@@ -282,6 +297,9 @@ endif()
 # bench_smoke 450–850 s（它本身就是 16MB×3 轮×多 codec 的计时测试，慢是正常的）。
 # core/archive 900 s 是 30 倍余量；bench_smoke 1800 s 是实测上界的两倍。
 set_tests_properties(core archive PROPERTIES TIMEOUT 900)
+if(TEST cli)
+  set_tests_properties(cli PROPERTIES TIMEOUT 300) # 它会多次启动 omnic.exe，每次都是整个进程
+endif()
 
 # TST-PERF-001 冒烟：16MB×3 轮中位 + 量级线（40%）。小语料下 reader/writer
 # 初始化等固定成本占比过高（mac 4MB 实测 zstd 低档虚高 ~18%），16MB 稀释到
@@ -306,13 +324,13 @@ endif()
 # MinGW：全静态链接 runtime（libgcc/libstdc++/winpthread，snappy 引入 C++ 与
 # zstd MT 引入 pthread），保证单二进制分发（BUS-005）
 if(WIN32 AND NOT MSVC)
-  foreach(_t omnic omnic_bench test_core feature_probe test_archive)
+  foreach(_t omnic omnic_bench test_core feature_probe test_archive test_cli)
     target_link_options(${_t} PRIVATE -static)
   endforeach()
 endif()
 
 # omnic 自身代码按严格 C11 编译（C_EXTENSIONS OFF）；第三方库走编译器默认（gnu 模式）
-foreach(_t omnic omnic_bench omnic_core test_core feature_probe test_archive)
+foreach(_t omnic omnic_bench omnic_core test_core feature_probe test_archive test_cli)
   set_target_properties(${_t} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 endforeach()
 

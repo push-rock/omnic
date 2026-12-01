@@ -958,14 +958,16 @@ static void test_lzip_decode(void) {
                                "bad-1-v1-dict-2.lz",      "bad-1-v1-magic-1.lz", "bad-1-v1-magic-2.lz",
                                "bad-1-v1-member-size.lz", "bad-1-v1-trailing-magic.lz",
                                "bad-1-v1-uncomp-size.lz", "unsupported-1-v234.lz", NULL};
-    const char *dir = "../third_party/xz/tests/files/";
-    char path[256];
+    /* 路径由 CMake 以 OMNIC_SOURCE_DIR 注入：以前是相对路径，从别的目录运行时语料找不到，
+     * 整段静默跳过（同一份测试在 build\ 下 654 项、在别处 584 项，差的 70 项就是这里和 .Z）。
+     * 语料是仓库的一部分，找不到是真问题，算失败而不是跳过。 */
+    char dir[1024]; /* 源码目录 + 相对路径 */
+    snprintf(dir, sizeof dir, "%s/third_party/xz/tests/files/", OMNIC_SOURCE_DIR);
+    char path[1200]; /* dir + 文件名 */
     snprintf(path, sizeof path, "%s%s", dir, good[0]);
     FILE *probe = fopen(path, "rb");
-    if (probe == NULL) {
-        printf("note: lzip corpus not found, skip corpus checks\n");
-        return;
-    }
+    CHECK(probe != NULL);
+    if (probe == NULL) return;
     fclose(probe);
     /* 语料先拷到工作目录再解压，避免输出落进 third_party */
     for (int i = 0; good[i] != NULL; i++) {
@@ -1130,17 +1132,17 @@ static void test_bzip2_decode(void) {
  * 验证升宽至 16 位与跨 4MB 输出。格式无校验和：截断只能解出前缀（上游
  * uncompress 同行为），测试如实断言该语义。 */
 static void test_compressz_decode(void) {
-    const char *dir = "../tests/files/";
+    /* 同上：绝对路径，找不到算失败（这个测试曾在干净目录下整段跳过而不自知） */
+    char dir[1024]; /* 源码目录 + 相对路径 */
+    snprintf(dir, sizeof dir, "%s/tests/files/", OMNIC_SOURCE_DIR);
     omnic_options o = def_opts();
     omnic_report rep;
-    char path[256];
+    char path[1200]; /* dir + 文件名 */
 
     snprintf(path, sizeof path, "%s%s", dir, "z_text.Z");
     FILE *probe = fopen(path, "rb");
-    if (probe == NULL) {
-        printf("note: .Z fixtures not found, skip\n");
-        return;
-    }
+    CHECK(probe != NULL);
+    if (probe == NULL) return;
     fclose(probe);
 
     /* 文本档：期望内容 = 模式行 x 400（行号递增，C 侧重构） */
@@ -1366,6 +1368,94 @@ static void test_default_archive_path(void) {
     }
 }
 
+/* 用 codec 自己的 decompress 解它自己压出来的流。
+ * test_roundtrip_full 走的是 omnic_decompress()，它按格式从注册表取"第一个能解的"——gzip 永远轮到
+ * 排在最前的 zlib。于是 zlib-ng 和 libdeflate 的解压函数从来没被任何测试调过。 */
+static void test_own_decompress(const char *name) {
+    const omnic_codec_ops *ops = omnic_codec_find(name);
+    CHECK(ops != NULL && ops->can_compress && ops->can_decompress);
+    if (ops == NULL || !ops->can_compress || !ops->can_decompress) return;
+
+    static char plain[200 * 1024];
+    for (size_t i = 0; i < sizeof(plain); i++) plain[i] = (char)('a' + (i * 7 + i / 61) % 26);
+
+    /* 压缩到内存 */
+    omnic_reader rin;
+    omnic_reader_init_mem(&rin, plain, sizeof(plain));
+    omnic_writer wout;
+    omnic_writer_init_mem(&wout);
+    CHECK(ops->compress(&rin, &wout, ops->default_level, 0) == OMNIC_OK);
+    size_t clen = 0;
+    uint8_t *comp = omnic_writer_mem_drain(&wout, &clen);
+    omnic_reader_fini(&rin);
+    CHECK(comp != NULL && clen > 0 && clen < sizeof(plain)); /* 这段文本压得下去 */
+
+    /* 用同一个 codec 解回来，逐字节相等 */
+    omnic_reader rc;
+    omnic_reader_init_mem(&rc, comp, clen);
+    omnic_writer wd;
+    omnic_writer_init_mem(&wd);
+    CHECK(ops->decompress(&rc, &wd) == OMNIC_OK);
+    size_t dlen = 0;
+    uint8_t *dec = omnic_writer_mem_drain(&wd, &dlen);
+    omnic_reader_fini(&rc);
+    CHECK(dec != NULL && dlen == sizeof(plain) && memcmp(dec, plain, sizeof(plain)) == 0);
+    free(dec);
+    free(comp);
+
+    /* 0 字节的输入：不是合法的压缩流，必须是数据错误（空输入 roundtrip 见 test_empty_roundtrip，
+     * 那里压出来的是"合法的空流"，和"什么都没有"是两回事） */
+    omnic_reader re;
+    omnic_reader_init_mem(&re, "", 0);
+    omnic_writer_init_mem(&wd);
+    CHECK(ops->decompress(&re, &wd) == OMNIC_E_DATA);
+    free(omnic_writer_mem_drain(&wd, NULL));
+    omnic_reader_fini(&re);
+
+    /* 垃圾输入：必须是数据错误，不能崩 */
+    static const uint8_t junk[] = "this is not a compressed stream at all, just words";
+    omnic_reader rj;
+    omnic_reader_init_mem(&rj, junk, sizeof(junk));
+    omnic_writer_init_mem(&wd);
+    CHECK(ops->decompress(&rj, &wd) == OMNIC_E_DATA);
+    free(omnic_writer_mem_drain(&wd, NULL));
+    omnic_reader_fini(&rj);
+}
+
+/* 公开的表接口：每个条目都能取到，越界返回 NULL，codec 名字都是注册表里有的 */
+static void test_public_tables(void) {
+    size_t n = omnic_policy_entry_count();
+    CHECK(n > 0);
+    size_t seen = 0;
+    for (size_t i = 0; i < n; i++) {
+        const omnic_policy_entry *e = omnic_policy_entry_at(i);
+        CHECK(e != NULL);
+        if (e == NULL) continue;
+        seen++;
+        CHECK(e->profile < 4);                         /* 四档之一 */
+        if (!omnic_policy_is_skip(e)) CHECK(omnic_codec_find(e->codec) != NULL); /* 指向真的 codec */
+    }
+    CHECK(seen == n);
+    CHECK(omnic_policy_entry_at(n) == NULL);           /* 越界 */
+    CHECK(omnic_policy_entry_at((size_t)-1) == NULL);
+
+    size_t cn = omnic_codec_count();
+    CHECK(cn > 0);
+    for (size_t i = 0; i < cn; i++) {
+        const omnic_codec_ops *ops = omnic_codec_at(i);
+        CHECK(ops != NULL && ops->name != NULL && ops->name[0] != '\0');
+        CHECK(ops->can_compress || ops->can_decompress); /* 至少会一样 */
+        if (ops->can_compress) CHECK(ops->compress != NULL && ops->min_level <= ops->max_level);
+        if (ops->can_decompress) CHECK(ops->decompress != NULL);
+    }
+    CHECK(omnic_codec_at(cn) == NULL);
+
+    CHECK(strcmp(omnic_basename("a/b/c.txt"), "c.txt") == 0);
+    CHECK(strcmp(omnic_basename("c.txt"), "c.txt") == 0);
+    CHECK(strcmp(omnic_basename("/abs/path/"), "") == 0);
+    CHECK(strcmp(omnic_basename(""), "") == 0);
+}
+
 int main(void) {
     cleanup_all();
     make_src();
@@ -1429,6 +1519,9 @@ int main(void) {
     rm("omnic_test_bigz");
     rm("omnic_test_bigr");
     rm("omnic_test_mtb");
+    test_own_decompress("zlib-ng");
+    test_own_decompress("libdeflate");
+    test_public_tables();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
