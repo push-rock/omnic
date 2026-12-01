@@ -39,14 +39,16 @@ static struct { int line; const char *cond; } g_failed[FAIL_MAX];
 static int g_failed_n = 0;
 
 /* 条件里常有逗号（CHECK(pack_tree(T, A, o) == OK)），预处理器会把它切成多个实参。
- * 用 __VA_ARGS__ 整体接住，再把它们拼回一个表达式；#__VA_ARGS__ 得到完整的条件文本。 */
+ * 用 __VA_ARGS__ 整体接住，再把它们拼回一个表达式；#__VA_ARGS__ 得到完整的条件文本。
+ * 失败行走 stderr：本文件里好几个测试用 dup2 把 fd 1 换掉再换回来，C 运行时的 stdout
+ * 缓冲区却还指着旧 fd——几千条 FAIL 行就这么被写进了已关闭的句柄，一个字都看不到。 */
 #define CHECK(...)                                                            \
     do {                                                                     \
         g_run++;                                                             \
         if (!(__VA_ARGS__)) {                                                \
             g_fail++;                                                        \
-            printf("FAIL %s:%d: %s  [err: %s]\n", __FILE__, __LINE__,        \
-                   #__VA_ARGS__, omnic_last_error());                        \
+            fprintf(stderr, "FAIL %s:%d: %s  [err: %s]\n", __FILE__, __LINE__, \
+                    #__VA_ARGS__, omnic_last_error());                        \
             if (g_failed_n < FAIL_MAX) {                                     \
                 g_failed[g_failed_n].line = __LINE__;                        \
                 g_failed[g_failed_n].cond = #__VA_ARGS__;                    \
@@ -1866,6 +1868,58 @@ static void test_index_fuzz(void) {
     remove(A);
 }
 
+/* 索引明文模糊：把索引解压出来，对明文的每一个字节每一个比特各翻转一次，重新压缩塞回去，
+ * 再让读取端完整地打开一遍。上面那个 test_index_fuzz 翻的是整个归档，但数据区的翻转只会
+ * 触发块 CRC，永远到不了索引解析里那几十条"不可信输入"的校验——而这些正是守着
+ * "恶意归档不能把程序搞崩"的代码。这里每一次翻转都直接落在解析器面前。
+ * 断言只有一条：不崩、不挂，返回值是合法的状态码。 */
+static void test_index_plaintext_fuzz(void) {
+    const char *T = "omnic_arc_ipf", *A = "omnic_arc_ipf.omnic";
+    char sub[64];
+    snprintf(sub, sizeof(sub), "%s/d", T);
+    rm_tree(T);
+    omnic_fs_mkdir_p(T);
+    omnic_fs_mkdir_p(sub);
+    char txt[96];
+    fill_text(txt, 60);
+    wfile("omnic_arc_ipf/a.txt", txt, 60);
+    wfile("omnic_arc_ipf/d/b.txt", txt, 60);
+    wfile("omnic_arc_ipf/empty", "", 0);
+    CHECK(pack_tree(T, A, mkopts(OMNIC_F_QUIET, 0)) == OMNIC_OK);
+    omnic_options o = mkopts(OMNIC_F_QUIET, 0);
+
+    size_t n = 0;
+    uint64_t io = 0;
+    uint32_t nent = 0, nblk = 0;
+    uint8_t *plain = load_index_plain(A, &n, &io, &nent, &nblk);
+    CHECK(plain != NULL && n > 64);
+    if (plain == NULL) { rm_tree(T); remove(A); return; }
+
+    size_t flips = 0, ok = 0, data_err = 0, other = 0;
+    for (size_t i = 0; i < n; i++) {
+        for (int k = 0; k < 8; k++) {
+            plain[i] ^= (uint8_t)(1u << k);
+            CHECK(save_index_plain(A, plain, n, io) == 0);
+            plain[i] ^= (uint8_t)(1u << k); /* 翻回去，下一轮从干净的明文出发 */
+            memset(&g_rep, 0, sizeof(g_rep));
+            omnic_status st = omnic_arc_verify(A, &o, &g_rep);
+            flips++;
+            if (st == OMNIC_OK) ok++;
+            else if (st == OMNIC_E_DATA) data_err++;
+            else other++;
+            /* 返回值只能是这三种之一；E_SYSTEM 说明读取端把畸形输入当成了 I/O 或内存故障 */
+            CHECK(st == OMNIC_OK || st == OMNIC_E_DATA || st == OMNIC_E_SYSTEM);
+        }
+    }
+    printf("note: index-plaintext fuzz: %zu flips -> %zu accepted, %zu data error, %zu other\n",
+           flips, ok, data_err, other);
+    CHECK(flips == n * 8);
+    CHECK(other == 0);
+    free(plain);
+    rm_tree(T);
+    remove(A);
+}
+
 /* ---- 第一组：--exclude 与扩展区（属主 / 扩展属性） ---- */
 
 static void test_exclude(void) {
@@ -2556,6 +2610,7 @@ int main(void) {
     test_v2_layout();
     test_v1_archive_readable();
     test_index_fuzz();
+    test_index_plaintext_fuzz();
     test_exclude();
     test_ext_area();
     test_index_mirror();
