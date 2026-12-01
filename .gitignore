@@ -1,4 +1,5 @@
 /build/
+/build-cov/
 /third_party/*.tar.gz
 /third_party/*.zip
 # 内部项目管理产物，不入库
