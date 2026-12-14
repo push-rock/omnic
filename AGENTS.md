@@ -120,8 +120,8 @@ unpack: Header → Footer → 尾部索引(坏了且有镜像则退回头部镜�
 ## 构建/测试/发布
 
 ```
-工具链: D:\toolchain\mingw64\bin\cmake.exe（cmake 不在 PATH）
-本地:   cmake --build build -j && build\test_core.exe && build\test_archive.exe
+工具链: CMake + 任一 C11 编译器（gcc/clang/MSVC）；cmake 需在 PATH 上
+本地:   cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
 CI:     ci.yml 六腿（ubuntu gcc/clang/clang+TSan, macos, win cl/MinGW）
         失败重跑 --rerun-failed（单次）；TSan 腿跑 core+archive 豁免两时序断言
 发布:   release.yml 监听 tag v* → 三平台构建+测试 → CHANGELOG 自动抽段
@@ -129,22 +129,9 @@ CI:     ci.yml 六腿（ubuntu gcc/clang/clang+TSan, macos, win cl/MinGW）
         写的顺序就是发布页顺序**（重打包警告放段首）
 版本号: src/include/omnic.h OMNIC_VERSION + CHANGELOG [Unreleased]→[版本]
 tag:    v0.3.1 起用附注标签（annotated：git tag -a vX.Y.Z -m "..."）
+回归基线: Silesia pack 28.97% / 61,402,164B；dickens xz-6 SHA-256
+        7C54B2024B21F4D3ECBF182E113B5F5152D9B3F925B557D008C61D396D311595；
+        MT xz -T8 于 202MB tar 输出 49,502,620B 且 -T8≡-T16
 ```
 
-## 本机环境备忘（AI 用）
-
-- 语料：Silesia 12 文件标准形态 = `build\silesia12`（211,938,580B，无扩展名
-  的 12 个）；`build\silesia` 是带扩展名的 24 个副本（成对重复）。AGENTS 旧版
-  写的 `%TEMP%\opencode\7zcmp\silesia12` **实测为空，勿用**。游戏树解包 =
-  `%TEMP%\opencode\gametree\tree`（8,586 文件 / 152,644,069B）；
-  本地语料 `build\gamepack.tar`（152,644,069B）**未删勿再误诊**
-- 回归基线：Silesia pack 28.97%/61,402,164B；dickens xz-6 SHA-256
-  `7C54B2024B21F4D3ECBF182E113B5F5152D9B3F925B557D008C61D396D311595`；
-  MT xz -T8 于 202MB tar 输出 49,502,620B 且 -T8≡-T16
-- PS 5.1 坑（反复咬人）：无 `&&`；`-Raw`/`-TotalCount` 不兼容；单行命令输出
-  的 `[0]` 是 Char（用 `@(...)[0]`）；`-Include` 需配 `-Recurse` 或用 Where-Object；
-  合成参数传原生 exe 被拒需拆分；后台任务跨小时会静默死——当日收工前前台
-  直查 CI 终态
-- 网络天气（2026-11 以来）：GitHub API 间歇超时；诊断小路 = check-runs
-  annotations API（几 KB 拿 FAIL 行，100KB 日志拉不动时用）
-- 文中行号基于 b82a973，带"2026-11-28 实测"标注的除外；代码演进后先重读再引用
+文中行号基于 b82a973，带"2026-11-28 实测"标注的除外；代码演进后先重读再引用
